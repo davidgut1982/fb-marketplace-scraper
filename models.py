@@ -63,8 +63,8 @@ class FBClassBullshit(Enum):
 
     IMAGE = "xt7dq6l xl1xv1r x6ikm8r x10wlt62 xh8yej3"
     LISTINGS = (
-        "x9f619 x78zum5 x1r8uery xdt5ytf x1iyjqo2 xs83m0k x1e558r4 x150jy0e x1iorvi4 "
-        "xjkvuk6 xnpuxes x291uyu x1uepa24"
+        "x9f619 x78zum5 x1r8uery xdt5ytf x1iyjqo2 xs83m0k x135b78x x11lfxj5 "
+        "xexx8yu x18d9i69 xnpuxes x1cjf5ee x17dddeq"
     )
     TITLE = "x1lliihq x6ikm8r x10wlt62 x1n2onr6"
     PRICE = (

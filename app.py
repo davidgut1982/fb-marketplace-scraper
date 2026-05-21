@@ -8,7 +8,9 @@ Version: 1.5.1
 Usage: python app.py
 """
 
-import json, logging, os, time, uvicorn
+import json, logging, os, random, re, time, urllib.parse, uvicorn
+import requests
+os.environ.setdefault("DISPLAY", ":99")
 
 from os import getenv
 from dotenv import load_dotenv
@@ -21,7 +23,9 @@ from playwright.sync_api import sync_playwright
 from playwright._impl._errors import TimeoutError
 
 from database import *
+import pyOfferUp
 from models import FBClassBullshit, MARKETPLACE_URL
+from human_behavior import human_delay, human_scroll, human_mouse_jitter, stealth_init
 
 # Retrieve sensitive data from environment variables
 load_dotenv()
@@ -112,7 +116,7 @@ def crawl_marketplace_new_results(city: str, category: str, query: str) -> JSONR
             logger.info(f"Found {len(new_results)} new listings.")
             return JSONResponse(db_results)
         return JSONResponse(results)
-    
+
     except AssertionError as e:
         raise HTTPException(401, str(e))
     except RuntimeError as e:
@@ -127,7 +131,7 @@ def crawl_marketplace_logic(city, category, query):
     Returns a list of listings
     """
     # logger.debug(f"Params: {city}, {category}, {query}")
-    
+
     # Define the URL to scrape.
     inputs = (city, category, query)
     marketplace_url = MARKETPLACE_URL.format(*inputs)
@@ -151,13 +155,25 @@ def crawl_marketplace_logic(city, category, query):
         with sync_playwright() as p:
             # Open a new browser page.
             logger.debug("Opening browser")
+            # headless=False for server/cron runs; human_behavior handles anti-detection
             browser = p.firefox.launch(headless=False)
-            context = browser.new_context()
+            context = browser.new_context(
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) "
+                    "Gecko/20100101 Firefox/125.0"
+                ),
+                viewport={"width": 1280, "height": 800},
+            )
             page = context.new_page()
+
+            # Inject stealth scripts before any navigation
+            stealth_init(page)
+
             load_cookies(context)
 
             logger.debug(f"Opening {marketplace_url}")
             page.goto(marketplace_url)
+            human_delay(1200, 2800)
 
             # Listen for dialog events and handle them
             def handle_dialog(dialog):
@@ -175,11 +191,12 @@ def crawl_marketplace_logic(city, category, query):
                 logged_in = attempt_login(page)
                 logger.debug(f"login status: {logged_in}")
                 page.wait_for_load_state("networkidle")
-            
+                human_delay(800, 2000)
+
             if not logged_in and login_attempts >= 3:
                 logger.error("Could not login after 3 attempts.")
                 raise AssertionError("Failed to login to Facebook")
-            
+
             logger.info("Finished login step.")
 
             if not logged_in:
@@ -188,36 +205,61 @@ def crawl_marketplace_logic(city, category, query):
                     page.wait_for_load_state("networkidle")
                     close_button = page.query_selector('div[aria-label="Close"][role="button"]')
                     if close_button.is_visible():
+                        human_mouse_jitter(page)
                         close_button.click()
+                        human_delay(500, 1200)
                         logger.debug("Closed Login Popup.")
                 except AttributeError:
                     pass
             else:
                 save_cookies(context)
-            
+
             # TODO: Other popups are preventing scrolling.
             # i.e. "Allow facebook.com to send notifications" popup
 
-            # Scroll down page to load more listings
+            # Scroll down page to load more listings using human_scroll for realism
             for _ in range(10):
-                page.keyboard.press("End")
+                human_scroll(page, "down")
                 logger.debug("Scroll...")
                 page.wait_for_load_state()
 
             page.wait_for_load_state()
             html = page.content()
+            # DEBUG: save raw HTML so we can inspect current FB selectors
+            with open("/tmp/fb_marketplace_raw.html", "w") as _dbg:
+                _dbg.write(html)
             soup = BeautifulSoup(html, "html.parser")
 
-            # Parse the listings
-            listings: list[element.Tag] = soup.find_all(
-                "div", class_=FBClassBullshit.LISTINGS.value
+            # Find listing containers via stable marketplace item hrefs
+            # More robust than class-based selectors which Facebook changes frequently
+            raw_links = soup.find_all(
+                "a", href=re.compile(r"/marketplace/item/")
             )
+            # Deduplicate by URL, walk up to listing container div
+            seen = set()
+            listings = []
+            for link in raw_links:
+                href = link.get("href", "")
+                item_id = href.split("/marketplace/item/")[1].split("/")[0].split("?")[0]
+                if item_id in seen:
+                    continue
+                seen.add(item_id)
+                container = link
+                for _ in range(12):
+                    container = container.parent
+                    if container is None:
+                        break
+                    cls = container.get("class", [])
+                    if container.name == "div" and 8 <= len(cls) <= 20:
+                        break
+                if container:
+                    listings.append(container)
             parsed = parse_listings(listings)
 
             logger.debug("Closing browser and returning JSON\n")
             browser.close()
             return parsed
-        
+
     except Exception as e:
         logger.critical("Fatal crash when parsing browser page\n", exc_info=True)
         raise RuntimeError(f"Unexpected crash during parsing. {e}")
@@ -233,11 +275,15 @@ def attempt_login(page):
     try:
         page.locator("div#loginform").wait_for(timeout=2000, state="visible")
         # Playwright auto-waits before doing actions.
+        human_mouse_jitter(page)
         page.locator('input[name="email"]').fill(FB_USER)
+        human_delay(400, 900)
         page.locator('input[name="pass"]').fill(FB_PASSWORD)
+        human_delay(300, 700)
         page.locator('button[name="login"]').click()
+        human_delay(1500, 3000)
         return True
-    
+
     except TimeoutError as timeout:
         logger.warning(f"Timeout on login attempt. {timeout}")
     return False
@@ -245,9 +291,8 @@ def attempt_login(page):
 
 def parse_listings(listings):
     """
-    Parses a list of HTML listings and extracts relevant information.
-    URL is required.
-    Returns: A list of dictionaries, each containing the listing data.
+    Parses listing containers. Extracts data from aria-label (stable) and image src.
+    aria-label format: "TITLE, $PRICE, LOCATION, listing ID"
     """
     logger.info("Parsing listings...")
     parsed = []
@@ -260,29 +305,45 @@ def parse_listings(listings):
             "image": None,
             "is_new": False
         }
-        # Get the item URL.
-        if post_url := listing.find("a", class_=FBClassBullshit.URL.value):
-            if isinstance(post_url, element.Tag):
-                url_part = post_url.get("href")
-                url_clean = url_part.split("/?")[0]
-                result["url"] = f"https://www.facebook.com{url_clean}/"
+
+        # Find the marketplace item link within the container
+        link = listing.find("a", href=re.compile(r"/marketplace/item/"))
+        if not link:
+            continue
+
+        # Extract URL
+        href = link.get("href", "")
+        url_clean = href.split("/?")[0].split("?")[0]
+        result["url"] = f"https://www.facebook.com{url_clean}/"
+
+        # Parse aria-label: "Title, $Price, Location, listing ID"
+        aria = link.get("aria-label", "")
+        if aria:
+            # Match pattern: title, price, location, listing ID
+            m = re.match(r"^(.*?),\s*(\$[\d,]+|Free|\$0),\s*(.*?),\s*listing \d+", aria)
+            if m:
+                result["title"] = m.group(1).strip()
+                result["price"] = m.group(2).strip()
+                result["location"] = m.group(3).strip()
+            else:
+                # Fallback: split by comma
+                parts = [p.strip() for p in aria.split(",")]
+                if len(parts) >= 2:
+                    result["title"] = parts[0]
+                    result["price"] = parts[1] if parts[1].startswith("$") or parts[1] == "Free" else None
+                    result["location"] = parts[2] if len(parts) > 2 else None
+
+        # Image: first img with a real src in the container
+        for img in listing.find_all("img"):
+            src = img.get("src", "")
+            if src and ("scontent" in src or "fbcdn" in src or src.startswith("http")):
+                result["image"] = src
+                break
+
+        if result["url"]:
+            parsed.append(result)
         else:
-            logger.warning(f"Listing {i} URL is None")
-
-        if result["url"] is not None:
-            # Get the text Elements
-            for item in (
-                FBClassBullshit.TITLE,
-                FBClassBullshit.LOCATION,
-                FBClassBullshit.PRICE,
-            ):
-                if html_text := listing.find("span", item.value):
-                    result[item.name.lower()] = html_text.text
-
-            # Get the item image.
-            if image := listing.find("img", class_=FBClassBullshit.IMAGE.value):
-                if isinstance(image, element.Tag):
-                    result["image"] = image.get("src")
+            logger.warning(f"Listing {i} has no URL, skipping")
 
             # Append the parsed data to the list.
             if any(result.values()):
@@ -301,6 +362,245 @@ def parse_listings(listings):
     logger.info(f'Parsed {len(parsed)} listings.')
     return parsed
 
+
+def crawl_craigslist_logic(query: str, postal: str = "60098",
+                            distance: int = 100, category: str = "sss") -> list[dict]:
+    """Scrape Craigslist search results for Woodstock IL area."""
+
+    # Map friendly category names to Craigslist category codes
+    category_map = {
+        "search":      "sss",   # all for sale
+        "tires":       "wta",   # wheels + tires
+        "electronics": "sys",   # computers / electronics
+        "bikes":       "bik",   # bikes
+        "sports":      "spo",   # sporting goods (rowing machines, etc.)
+    }
+    cl_category = category_map.get(category, category if len(category) <= 4 else "sss")
+
+    url = f"https://chicago.craigslist.org/search/{cl_category}"
+    params = {
+        "query":           query,
+        "postal":          postal,
+        "search_distance": distance,
+        "hasPic":          1,
+        "sort":            "date",
+    }
+    headers = {
+        "User-Agent":      ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/120.0.0.0 Safari/537.36"),
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+
+    try:
+        time.sleep(random.uniform(1.5, 3.0))
+        resp = requests.get(url, params=params, headers=headers, timeout=20)
+        resp.raise_for_status()
+    except Exception as e:
+        logger.error(f"Craigslist request failed: {e}")
+        return []
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    # Try JSON-LD first (new Craigslist structure)
+    script_tag = soup.select_one("script[id='ld_searchpage_results']")
+    results: list[dict] = []
+
+    if script_tag:
+        try:
+            json_data = json.loads(script_tag.text).get("itemListElement", [])
+            for entry in json_data:
+                item   = entry.get("item", {})
+                offers = item.get("offers", {})
+                loc    = offers.get("availableAtOrFrom", {}).get("address", {})
+                images = item.get("image", [])
+
+                price = None
+                try:
+                    raw_price = offers.get("price")
+                    if raw_price is not None:
+                        price = float(raw_price)
+                except (ValueError, TypeError):
+                    pass
+
+                locality = loc.get("addressLocality", "")
+                region   = loc.get("addressRegion", "")
+                location = ", ".join(p for p in [locality, region] if p)
+
+                results.append({
+                    "title":    item.get("name", ""),
+                    "price":    f"${int(price)}" if price is not None else None,
+                    "url":      item.get("url", ""),
+                    "location": location,
+                    "image":    (images[0] if isinstance(images, list) and images
+                                 else images if isinstance(images, str) else None),
+                    "is_new":   False,
+                })
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            logger.warning(f"Craigslist JSON-LD parse failed: {e}, falling back to HTML")
+
+    # Fallback: parse HTML directly if JSON-LD not available or empty
+    if not results:
+        for li in soup.select("li.cl-search-result, li.result-row"):
+            try:
+                title_el = li.select_one("a.cl-app-anchor span.label, .result-title")
+                price_el = li.select_one(".priceinfo, .result-price")
+                link_el  = li.select_one("a.cl-app-anchor, a.result-title")
+                img_el   = li.select_one("img")
+                loc_el   = li.select_one(".meta .separator ~ span, .result-hood")
+
+                title      = title_el.get_text(strip=True) if title_el else ""
+                price_text = price_el.get_text(strip=True) if price_el else ""
+                price_str  = None
+                m = re.search(r'[\d,]+', price_text)
+                if m:
+                    try:
+                        price_str = f"${int(float(m.group().replace(',', '')))}"
+                    except ValueError:
+                        pass
+
+                href = link_el.get("href", "") if link_el else ""
+                if href and not href.startswith("http"):
+                    href = "https://chicago.craigslist.org" + href
+
+                image    = img_el.get("src") if img_el else None
+                location = loc_el.get_text(strip=True).strip("()") if loc_el else ""
+
+                if title:
+                    results.append({
+                        "title":    title,
+                        "price":    price_str,
+                        "url":      href,
+                        "location": location,
+                        "image":    image,
+                        "is_new":   False,
+                    })
+            except Exception:
+                continue
+
+    logger.info(f"Craigslist '{query}' => {len(results)} results")
+    return results
+
+
+@app.get("/crawl_craigslist/new_results")
+def crawl_craigslist_new_results(city: str, category: str, query: str) -> JSONResponse:
+    """
+    Scrape Craigslist and store results in the same DB as FB Marketplace.
+    Query string format mirrors the FB endpoint:
+      query=<term>&minPrice=50&maxPrice=800&radiusOverride=100
+    Returns: A JSON Response containing a list of listings (same schema as FB endpoint).
+    """
+    try:
+        logger.debug("Entering crawl_craigslist_new_results")
+
+        # Parse the compound query string (same format as FB endpoint)
+        params: dict[str, str] = {}
+        for part in query.split("&"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                params[urllib.parse.unquote_plus(k)] = urllib.parse.unquote_plus(v)
+
+        search_term = params.get("query", "")
+        distance    = int(params.get("radiusOverride", 100))
+
+        results = crawl_craigslist_logic(search_term, postal="60098",
+                                          distance=distance, category=category)
+
+        if results and category != "test":
+            # Use city="craigslist" to keep CL results in a separate search_criteria row
+            # from FB results so stale-removal doesn't cross-contaminate the two sources.
+            search_id = get_or_insert_search_criteria("craigslist", category, query)
+            logger.info(f"Craigslist DB search_id={search_id}")
+
+            remove_stale_results(search_id, results)
+            insert_new_results(search_id, results)
+            new_results = get_new_results(search_id)
+            db_results  = get_results(search_id)
+            set_all_not_new(search_id)
+
+            logger.info(f"Craigslist: {len(new_results)} new listings stored.")
+            return JSONResponse(db_results)
+
+        return JSONResponse(results)
+
+    except Exception as e:
+        logger.error(f"Craigslist crawl error: {e}", exc_info=True)
+        return JSONResponse(content=[], status_code=200)
+
+
+
+
+def crawl_offerup_logic(query: str, lat: float = 42.3147, lon: float = -88.4487) -> list[dict]:
+    """Search OfferUp using pyOfferUp library."""
+    try:
+        time.sleep(random.uniform(1.0, 2.5))
+        posts = pyOfferUp.get_listings_by_lat_lon(
+            query=query,
+            lat=lat,
+            lon=lon,
+            limit=100
+        )
+        results = []
+        for p in posts:
+            price = None
+            try:
+                price_str = str(p.get("price", "") or "")
+                price_str = price_str.replace("$", "").replace(",", "").strip()
+                if price_str and price_str != "0":
+                    price = f"${price_str}"
+            except Exception:
+                pass
+
+            results.append({
+                "title": p.get("title", ""),
+                "price": price,
+                "url": p.get("listingUrl", ""),
+                "location": p.get("locationName", ""),
+                "image": (p.get("image") or {}).get("url") if isinstance(p.get("image"), dict) else p.get("image"),
+                "source": "offerup",
+            })
+
+        logger.info(f"OfferUp {query!r} => {len(results)} results")
+        return results
+    except Exception as e:
+        logger.error(f"OfferUp error for {query!r}: {e}")
+        return []
+
+
+@app.get("/crawl_offerup/new_results")
+def crawl_offerup_new_results(city: str, category: str, query: str) -> JSONResponse:
+    """Search OfferUp and store results. Same interface as FB/CL endpoints."""
+    try:
+        logger.debug("Entering crawl_offerup_new_results")
+
+        params: dict[str, str] = {}
+        for part in query.split("&"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                params[urllib.parse.unquote_plus(k)] = urllib.parse.unquote_plus(v)
+
+        search_term = params.get("query", "")
+        results = crawl_offerup_logic(search_term)
+
+        if results and category != "test":
+            search_id = get_or_insert_search_criteria("offerup", category, query)
+            logger.info(f"OfferUp DB search_id={search_id}")
+
+            remove_stale_results(search_id, results)
+            insert_new_results(search_id, results)
+            new_results = get_new_results(search_id)
+            db_results  = get_results(search_id)
+            set_all_not_new(search_id)
+
+            logger.info(f"OfferUp: {len(new_results)} new listings stored.")
+            return JSONResponse(db_results)
+
+        return JSONResponse(results)
+
+    except Exception as e:
+        logger.error(f"OfferUp crawl error: {e}", exc_info=True)
+        return JSONResponse(content=[], status_code=200)
 
 def save_cookies(context, file="static/cookies.json"):
     cookies = context.cookies()
@@ -377,7 +677,7 @@ if __name__ == "__main__":
     except Exception as e:
         logger.warning(f"Database Error\n{e}")
     print()
-    
+
     # Run the app.
     uvicorn.run(
         # Specify the app as the FastAPI app.

@@ -12,7 +12,7 @@ from os import getenv
 from dotenv import load_dotenv
 from logging import getLogger
 
-from sqlalchemy import create_engine, inspect, delete, update
+from sqlalchemy import create_engine, inspect, delete, update, text
 from sqlalchemy import (
     Boolean, Column, DateTime, ForeignKey, Integer,
     String, Text, UniqueConstraint
@@ -47,7 +47,7 @@ class SearchCriteria(Base):
 
 class Listing(Base):
     __tablename__ = "results"
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     search_id = Column(Integer, ForeignKey("search_criteria.id"))
     order = Column(Integer)
@@ -58,6 +58,10 @@ class Listing(Base):
     image = Column(Text)
     is_new = Column(Boolean, default=True)
     timestamp = Column(DateTime, server_default=func.now())
+    # Soft-delete tracking: set to now() each time URL is seen in a scrape,
+    # set to NULL when the URL disappears from results.  Replaces hard delete
+    # in remove_stale_results to prevent duplicate-URL re-insertion bug.
+    last_seen_at = Column(DateTime, server_default=func.now())
 
     __table_args__ = (
         UniqueConstraint("search_id", "url", name="uix_search_id_url"),
@@ -90,12 +94,24 @@ def init_db():
     logger.debug("init database.")
     Base.metadata.create_all(engine)
     inspector = inspect(engine)
-        
+
     # Check if tables are available
     if "search_criteria" not in inspector.get_table_names():
         raise RuntimeError("Table 'search_criteria' is not available.")
     if "results" not in inspector.get_table_names():
         raise RuntimeError("Table 'results' is not available.")
+
+    # Migration: ensure last_seen_at column exists on legacy DBs
+    cols = {c["name"] for c in inspector.get_columns("results")}
+    if "last_seen_at" not in cols:
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("ALTER TABLE results ADD COLUMN last_seen_at DATETIME"))
+                conn.execute(text("UPDATE results SET last_seen_at = COALESCE(timestamp, CURRENT_TIMESTAMP) WHERE last_seen_at IS NULL"))
+                conn.commit()
+            logger.info("Added last_seen_at column to results table (backfilled from timestamp)")
+        except Exception as exc:
+            logger.warning("Failed to add last_seen_at column: %s", exc)
     
 def wipe_database():
     """Wipes the entire database by dropping all tables."""
@@ -125,8 +141,25 @@ def get_or_insert_search_criteria(city, category, query):
     return search_criteria.id
 
 def insert_new_results(search_id, results):
-    """Insert new results into the database."""
+    """Insert new results into the database. Also refresh last_seen_at for
+    URLs already in this search (soft-touch instead of re-insert)."""
     existing_urls = {listing.url for listing in session.query(Listing.url).filter_by(search_id=search_id).all()}
+    current_urls = [r.get("url") for r in results if r.get("url")]
+
+    # Refresh last_seen_at for URLs we've seen before in this search
+    refreshed_urls = [u for u in current_urls if u in existing_urls]
+    if refreshed_urls:
+        try:
+            session.execute(
+                update(Listing)
+                .where(Listing.search_id == search_id, Listing.url.in_(refreshed_urls))
+                .values(last_seen_at=func.now())
+            )
+            session.commit()
+            logger.debug(f"Refreshed last_seen_at for {len(refreshed_urls)} existing URLs")
+        except Exception as exc:
+            session.rollback()
+            logger.warning(f"Failed to refresh last_seen_at: {exc}")
 
     # Filter out results with URLs that already exist
     new_results = [
@@ -139,6 +172,7 @@ def insert_new_results(search_id, results):
             location = listing.get("location"),
             image = listing.get("image"),
             is_new = True,
+            last_seen_at = func.now(),
         )
         for index, listing in enumerate(results)
         if listing.get("url") not in existing_urls
@@ -148,8 +182,19 @@ def insert_new_results(search_id, results):
     try:
         if new_results:
             logger.info(f"Bulk inserting {len(new_results)} results.")
-            session.bulk_save_objects(new_results)
+            # Insert one at a time to skip UNIQUE constraint violations
+            # (same URL can appear across multiple CL search terms)
+            inserted = 0
+            for obj in new_results:
+                try:
+                    session.add(obj)
+                    session.flush()
+                    inserted += 1
+                except Exception:
+                    session.rollback()
             session.commit()
+            if inserted < len(new_results):
+                logger.info(f"Skipped {len(new_results)-inserted} duplicate URLs")
         else:
             logger.info("No new results to insert.")
     except Exception as e:
@@ -177,22 +222,27 @@ def set_all_not_new(search_id):
         logger.error(f"An error occurred while updating listing 'is_new' records: {e}")
 
 def remove_stale_results(search_id, results):
-    """Remove listings that are no longer present in the latest results."""
+    """Soft-mark listings no longer present in latest results by setting
+    last_seen_at = NULL. Does NOT delete rows -- preserves scoring history
+    and prevents duplicate-URL re-insertion bug."""
     try:
         latest_urls = {listing.get("url") for listing in results}
 
-        # Perform a bulk delete of stale results.
-        stmt = delete(Listing).where(
-            Listing.search_id == search_id,
-            ~Listing.url.in_(latest_urls)
+        stmt = (
+            update(Listing)
+            .where(
+                Listing.search_id == search_id,
+                ~Listing.url.in_(latest_urls),
+            )
+            .values(last_seen_at=None)
         )
         engine_result = session.execute(stmt)
         session.commit()
-        logger.info(f"Deleted {engine_result.rowcount} stale listings.")
+        logger.info(f"Soft-marked {engine_result.rowcount} stale listings (last_seen_at=NULL).")
 
     except Exception as e:
         session.rollback()  # Rollback the transaction on error
-        logger.error(f"An error occurred while removing stale listings: {e}")
+        logger.error(f"An error occurred while soft-marking stale listings: {e}")
 
 def get_results(search_id):
     """Retrieve existing results for a given search_id."""
