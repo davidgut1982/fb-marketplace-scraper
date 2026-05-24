@@ -8,7 +8,7 @@ Version: 1.5.1
 Usage: python app.py
 """
 
-import json, logging, os, random, re, time, urllib.parse, uvicorn
+import atexit, json, logging, os, random, re, signal, sys, time, urllib.parse, uvicorn
 import requests
 os.environ.setdefault("DISPLAY", ":99")
 
@@ -41,6 +41,137 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# W11: Persistent Playwright browser
+# ---------------------------------------------------------------------------
+# Reuse a single Firefox instance + context across all /crawl_marketplace
+# calls in a run. Launching Firefox per request was costing 90-150s each and
+# causing solar-inverter searches to hit the 300s client timeout.
+#
+# - One playwright + browser + context for the lifetime of the API process.
+# - Each request gets a fresh page (cheap), closed after use.
+# - Health check on every access: if browser crashed / disconnected, relaunch.
+# - Cookies loaded once into the context; saved back when a login succeeds.
+# - Cleanly torn down on process exit (atexit + SIGTERM).
+# ---------------------------------------------------------------------------
+_pw = None
+_browser = None
+_context = None
+
+# headless=False is preserved from the original implementation because FB's
+# anti-bot heuristics flag headless Firefox aggressively for marketplace
+# scraping. We rely on Xvfb (DISPLAY=:99, set at module load) to provide a
+# virtual display for the long-lived browser process.
+_HEADLESS = False
+
+# user-agent and viewport mirror what crawl_marketplace_logic previously set
+# per-request, so cookies/session fingerprint stay consistent across calls.
+_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) "
+    "Gecko/20100101 Firefox/125.0"
+)
+_VIEWPORT = {"width": 1280, "height": 800}
+
+
+def _load_cookies_into(context, file="static/cookies.json"):
+    """Load saved cookies into a Playwright context if file exists."""
+    if os.path.exists(file):
+        try:
+            with open(file, "r") as f:
+                cookies = json.load(f)
+            context.add_cookies(cookies)
+            logger.info("Loaded saved cookies into persistent browser context.")
+        except Exception as e:
+            logger.warning(f"Failed loading cookies into persistent context: {e}")
+    else:
+        logger.info("Cookies file not found; persistent context starts fresh.")
+
+
+def _shutdown_browser():
+    """Tear down the persistent browser stack. Safe to call multiple times."""
+    global _pw, _browser, _context
+    try:
+        if _context is not None:
+            try:
+                _context.close()
+            except Exception:
+                pass
+        if _browser is not None:
+            try:
+                _browser.close()
+            except Exception:
+                pass
+        if _pw is not None:
+            try:
+                _pw.stop()
+            except Exception:
+                pass
+    finally:
+        _pw = None
+        _browser = None
+        _context = None
+        logger.info("Persistent Playwright browser shut down.")
+
+
+def get_or_create_browser():
+    """
+    Return a healthy Playwright BrowserContext, launching/relaunching as needed.
+
+    Health check: if the browser handle is gone or disconnected (e.g. Firefox
+    crashed, OOM-killed, or the session was invalidated mid-run), we tear down
+    the stale state and start fresh.
+    """
+    global _pw, _browser, _context
+
+    # Fast path: existing browser is alive.
+    if _browser is not None and _context is not None:
+        try:
+            if _browser.is_connected():
+                return _context
+        except Exception:
+            # Any exception talking to the browser handle means it's dead.
+            pass
+        # Browser handle exists but is unhealthy; reap it.
+        logger.warning("Persistent browser unhealthy; relaunching.")
+        _shutdown_browser()
+
+    # Cold start (or post-crash relaunch).
+    logger.info("Launching persistent Firefox browser (headless=%s).", _HEADLESS)
+    _pw = sync_playwright().start()
+    # --disable-dev-shm-usage avoids /dev/shm exhaustion in containers when
+    # the browser lives a long time and accumulates page allocations.
+    _browser = _pw.firefox.launch(
+        headless=_HEADLESS,
+        args=["--no-sandbox", "--disable-dev-shm-usage"],
+    )
+    _context = _browser.new_context(
+        user_agent=_UA,
+        viewport=_VIEWPORT,
+    )
+    _load_cookies_into(_context)
+    return _context
+
+
+# Register cleanup hooks so we don't leak Firefox processes on shutdown.
+atexit.register(_shutdown_browser)
+
+
+def _signal_cleanup(signum, _frame):
+    logger.info(f"Received signal {signum}; shutting down browser and exiting.")
+    _shutdown_browser()
+    # Exit through sys.exit so atexit re-entry is a no-op (idempotent).
+    sys.exit(0)
+
+
+for _sig in (signal.SIGTERM, signal.SIGINT):
+    try:
+        signal.signal(_sig, _signal_cleanup)
+    except (ValueError, OSError):
+        # signal.signal only works in the main thread; uvicorn workers spawned
+        # outside main thread won't allow this. Best-effort registration.
+        pass
 
 
 # Create an instance of the FastAPI class.
@@ -149,120 +280,118 @@ def crawl_marketplace_logic(city, category, query):
             "is_new": True
         }]
 
-    # Get listings based on the results from the url query.
+    # Get listings using the persistent Playwright browser. Cookies were loaded
+    # into the context when it was first created; we just open a fresh page.
+    page = None
     try:
-        # Initialize the session using Playwright.
-        with sync_playwright() as p:
-            # Open a new browser page.
-            logger.debug("Opening browser")
-            # headless=False for server/cron runs; human_behavior handles anti-detection
-            browser = p.firefox.launch(headless=False)
-            context = browser.new_context(
-                user_agent=(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) "
-                    "Gecko/20100101 Firefox/125.0"
-                ),
-                viewport={"width": 1280, "height": 800},
-            )
-            page = context.new_page()
+        context = get_or_create_browser()
+        logger.debug("Opening new page on persistent browser context")
+        page = context.new_page()
 
-            # Inject stealth scripts before any navigation
-            stealth_init(page)
+        # Inject stealth scripts before any navigation
+        stealth_init(page)
 
-            load_cookies(context)
+        logger.debug(f"Opening {marketplace_url}")
+        page.goto(marketplace_url)
+        human_delay(1200, 2800)
 
-            logger.debug(f"Opening {marketplace_url}")
-            page.goto(marketplace_url)
-            human_delay(1200, 2800)
+        # Listen for dialog events and handle them
+        def handle_dialog(dialog):
+            logger.debug(f"Dialog detected with type: {dialog.type}")
+            dialog.dismiss()  # or dialog.accept() based on the scenario
 
-            # Listen for dialog events and handle them
-            def handle_dialog(dialog):
-                logger.debug(f"Dialog detected with type: {dialog.type}")
-                dialog.dismiss()  # or dialog.accept() based on the scenario
+        page.on("dialog", handle_dialog)
 
-            page.on("dialog", handle_dialog)
+        # Attempt login if prompted
+        logged_in = True
+        login_attempts = 0
+        while login_attempts < 3 and page.locator("div#loginform").is_visible():
+            login_attempts += 1
+            logged_in = False
+            logged_in = attempt_login(page)
+            logger.debug(f"login status: {logged_in}")
+            page.wait_for_load_state("networkidle")
+            human_delay(800, 2000)
 
-            # Attempt login if prompted
-            logged_in = True
-            login_attempts = 0
-            while login_attempts < 3 and page.locator("div#loginform").is_visible():
-                login_attempts += 1
-                logged_in = False
-                logged_in = attempt_login(page)
-                logger.debug(f"login status: {logged_in}")
+        if not logged_in and login_attempts >= 3:
+            logger.error("Could not login after 3 attempts.")
+            raise AssertionError("Failed to login to Facebook")
+
+        logger.info("Finished login step.")
+
+        if not logged_in:
+            try:
+                # close potential login popup
                 page.wait_for_load_state("networkidle")
-                human_delay(800, 2000)
+                close_button = page.query_selector('div[aria-label="Close"][role="button"]')
+                if close_button.is_visible():
+                    human_mouse_jitter(page)
+                    close_button.click()
+                    human_delay(500, 1200)
+                    logger.debug("Closed Login Popup.")
+            except AttributeError:
+                pass
+        else:
+            # Persist any refreshed session cookies back to disk so the next
+            # cold start of the API picks them up.
+            save_cookies(context)
 
-            if not logged_in and login_attempts >= 3:
-                logger.error("Could not login after 3 attempts.")
-                raise AssertionError("Failed to login to Facebook")
+        # TODO: Other popups are preventing scrolling.
+        # i.e. "Allow facebook.com to send notifications" popup
 
-            logger.info("Finished login step.")
-
-            if not logged_in:
-                try:
-                    # close potential login popup
-                    page.wait_for_load_state("networkidle")
-                    close_button = page.query_selector('div[aria-label="Close"][role="button"]')
-                    if close_button.is_visible():
-                        human_mouse_jitter(page)
-                        close_button.click()
-                        human_delay(500, 1200)
-                        logger.debug("Closed Login Popup.")
-                except AttributeError:
-                    pass
-            else:
-                save_cookies(context)
-
-            # TODO: Other popups are preventing scrolling.
-            # i.e. "Allow facebook.com to send notifications" popup
-
-            # Scroll down page to load more listings using human_scroll for realism
-            for _ in range(10):
-                human_scroll(page, "down")
-                logger.debug("Scroll...")
-                page.wait_for_load_state()
-
+        # Scroll down page to load more listings using human_scroll for realism
+        for _ in range(10):
+            human_scroll(page, "down")
+            logger.debug("Scroll...")
             page.wait_for_load_state()
-            html = page.content()
-            # DEBUG: save raw HTML so we can inspect current FB selectors
-            with open("/tmp/fb_marketplace_raw.html", "w") as _dbg:
-                _dbg.write(html)
-            soup = BeautifulSoup(html, "html.parser")
 
-            # Find listing containers via stable marketplace item hrefs
-            # More robust than class-based selectors which Facebook changes frequently
-            raw_links = soup.find_all(
-                "a", href=re.compile(r"/marketplace/item/")
-            )
-            # Deduplicate by URL, walk up to listing container div
-            seen = set()
-            listings = []
-            for link in raw_links:
-                href = link.get("href", "")
-                item_id = href.split("/marketplace/item/")[1].split("/")[0].split("?")[0]
-                if item_id in seen:
-                    continue
-                seen.add(item_id)
-                container = link
-                for _ in range(12):
-                    container = container.parent
-                    if container is None:
-                        break
-                    cls = container.get("class", [])
-                    if container.name == "div" and 8 <= len(cls) <= 20:
-                        break
-                if container:
-                    listings.append(container)
-            parsed = parse_listings(listings)
+        page.wait_for_load_state()
+        html = page.content()
+        # DEBUG: save raw HTML so we can inspect current FB selectors
+        with open("/tmp/fb_marketplace_raw.html", "w") as _dbg:
+            _dbg.write(html)
+        soup = BeautifulSoup(html, "html.parser")
 
-            logger.debug("Closing browser and returning JSON\n")
-            browser.close()
-            return parsed
+        # Find listing containers via stable marketplace item hrefs
+        # More robust than class-based selectors which Facebook changes frequently
+        raw_links = soup.find_all(
+            "a", href=re.compile(r"/marketplace/item/")
+        )
+        # Deduplicate by URL, walk up to listing container div
+        seen = set()
+        listings = []
+        for link in raw_links:
+            href = link.get("href", "")
+            item_id = href.split("/marketplace/item/")[1].split("/")[0].split("?")[0]
+            if item_id in seen:
+                continue
+            seen.add(item_id)
+            container = link
+            for _ in range(12):
+                container = container.parent
+                if container is None:
+                    break
+                cls = container.get("class", [])
+                if container.name == "div" and 8 <= len(cls) <= 20:
+                    break
+            if container:
+                listings.append(container)
+        parsed = parse_listings(listings)
+
+        logger.debug("Returning JSON; page closed, browser kept alive\n")
+        return parsed
 
     except Exception as e:
         logger.critical("Fatal crash when parsing browser page\n", exc_info=True)
         raise RuntimeError(f"Unexpected crash during parsing. {e}")
+    finally:
+        # Always close the per-request page so we don't leak tabs in the
+        # long-lived browser context. The browser/context themselves stay up.
+        if page is not None:
+            try:
+                page.close()
+            except Exception:
+                pass
 
 
 def attempt_login(page):
