@@ -22,7 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from playwright.sync_api import sync_playwright
 from playwright._impl._errors import TimeoutError
 
-from database import *
+from database import get_or_insert_search_criteria, remove_stale_results, insert_new_results, get_new_results, get_results, set_all_not_new, init_db, Listing
 import pyOfferUp
 from models import FBClassBullshit, MARKETPLACE_URL
 from human_behavior import human_delay, human_scroll, human_mouse_jitter, stealth_init
