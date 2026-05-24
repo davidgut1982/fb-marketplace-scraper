@@ -339,11 +339,33 @@ def crawl_marketplace_logic(city, category, query):
         # TODO: Other popups are preventing scrolling.
         # i.e. "Allow facebook.com to send notifications" popup
 
-        # Scroll down page to load more listings using human_scroll for realism
-        for _ in range(10):
+        # Scroll down page to load more listings using human_scroll for realism.
+        # Scroll until no new listing cards appear for N consecutive scrolls, with a
+        # hard cap so a broken page can never wedge the scraper. The listing selector
+        # below mirrors the one used by the parser further down so the count we track
+        # is the same set of items we will ultimately extract.
+        MAX_SCROLLS = 40
+        NO_NEW_RESULTS_LIMIT = 3
+        prev_count = 0
+        no_new_streak = 0
+        for scroll_i in range(MAX_SCROLLS):
             human_scroll(page, "down")
-            logger.debug("Scroll...")
             page.wait_for_load_state()
+            page.wait_for_timeout(1500)
+            try:
+                current_count = page.locator("a[href*='/marketplace/item/']").count()
+            except Exception as exc:
+                logger.debug(f"Scroll {scroll_i}: count failed ({exc}); breaking")
+                break
+            logger.debug(f"Scroll {scroll_i}: {current_count} listing anchors visible")
+            if current_count <= prev_count:
+                no_new_streak += 1
+                if no_new_streak >= NO_NEW_RESULTS_LIMIT:
+                    logger.debug("No new listings for %d consecutive scrolls; stopping" % no_new_streak)
+                    break
+            else:
+                no_new_streak = 0
+            prev_count = current_count
 
         page.wait_for_load_state()
         html = page.content()
