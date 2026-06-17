@@ -25,6 +25,7 @@ from playwright._impl._errors import TimeoutError
 
 from database import get_or_insert_search_criteria, remove_stale_results, insert_new_results, get_new_results, get_results, set_all_not_new, init_db, Listing
 import pyOfferUp
+from ebay_motors import EbayMotorsScraper
 from models import FBClassBullshit, MARKETPLACE_URL, VEHICLE_SOURCE_CATEGORIES, CRAIGSLIST_CATEGORY_MAP
 from human_behavior import human_delay, human_scroll, human_mouse_jitter, stealth_init
 
@@ -949,6 +950,52 @@ def crawl_offerup_new_results(city: str, category: str, query: str) -> JSONRespo
 
     except Exception as e:
         logger.error(f"OfferUp crawl error: {e}", exc_info=True)
+        return JSONResponse(content=[], status_code=200)
+
+
+@app.get("/crawl_ebay/new_results")
+def crawl_ebay_new_results(city: str, category: str, query: str) -> JSONResponse:
+    """Search eBay Motors and store results. Same interface as FB/CL/OfferUp endpoints."""
+    try:
+        logger.debug("Entering crawl_ebay_new_results")
+
+        params: dict[str, str] = {}
+        for part in query.split("&"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                params[urllib.parse.unquote_plus(k)] = urllib.parse.unquote_plus(v)
+
+        search_term = params.get("query", "")
+        min_price_str = params.get("minPrice")
+        max_price_str = params.get("maxPrice")
+        min_price = float(min_price_str) if min_price_str else None
+        max_price = float(max_price_str) if max_price_str else None
+
+        scraper = EbayMotorsScraper()
+        results = scraper.search(
+            search_term,
+            max_results=50,
+            min_price=min_price,
+            max_price=max_price,
+        )
+
+        if results and category != "test":
+            search_id = get_or_insert_search_criteria("ebay", category, query)
+            logger.info(f"eBay DB search_id={search_id}")
+
+            remove_stale_results(search_id, results)
+            insert_new_results(search_id, results)
+            new_results = get_new_results(search_id)
+            db_results  = get_results(search_id)
+            set_all_not_new(search_id)
+
+            logger.info(f"eBay: {len(new_results)} new listings stored.")
+            return JSONResponse(db_results)
+
+        return JSONResponse(results)
+
+    except Exception as e:
+        logger.error(f"eBay crawl error: {e}", exc_info=True)
         return JSONResponse(content=[], status_code=200)
 
 def save_cookies(context, file="static/cookies.json"):

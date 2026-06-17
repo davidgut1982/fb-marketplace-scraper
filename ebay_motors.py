@@ -1,182 +1,285 @@
-# ACTIVATE: register in scraper/app.py once EBAY_APP_ID + EBAY_CERT_ID are set in .env
 """
-eBay Motors scraper for DealFinder (STUB -- not wired into the pipeline).
+eBay Motors scraper for DealFinder — requests + BeautifulSoup implementation.
 
-Uses the eBay Buy Browse API:
-  POST https://api.ebay.com/identity/v1/oauth2/token   (client-credentials OAuth)
-  GET  https://api.ebay.com/buy/browse/v1/item_summary/search
+No API key or login required. Searches the Cars & Trucks category (6001) on
+ebay.com using the standard search page, sorted by newly listed (_sop=10).
 
-Scope: eBay Motors US marketplace (X-EBAY-C-MARKETPLACE-ID: EBAY_MOTORS_US),
-category 6001 (Cars & Trucks), keyword search.
+Output is mapped to the DealFinder listing schema so results drop directly into
+the same DB path as FB/Craigslist/OfferUp:
+    {title, price, location, url, image, mileage, year, make, model, source, is_new}
 
-Output is mapped to DealFinder's listing schema so this can be dropped into the
-same DB path the FB/Craigslist/OfferUp scrapers use:
-    {title, price, location, url, image, mileage, year, make, model, is_new}
-
-This module is intentionally NOT imported by app.py. To activate:
-  1. Add EBAY_APP_ID and EBAY_CERT_ID (Client ID / Client Secret from the eBay
-     developer portal) to /opt/dealfinder/.env
-  2. In app.py, add an endpoint that calls EbayMotorsScraper().search(...) and
-     stores results via the existing database helpers, mirroring
-     crawl_craigslist_new_results.
-
-No third-party deps beyond `requests`. All network calls fail silently and
-return [] / None so a misconfigured or down eBay API never crashes a run.
+Fail-silent contract: any network or parse error returns [] and never raises.
+The pipeline treats eBay as best-effort enrichment, so partial or empty results
+are always acceptable.
 """
 
 from __future__ import annotations
 
-import base64
 import logging
-import os
+import random
+import re
 import time
 from typing import Any
 
 import requests
+from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
 
-# Production eBay endpoints. Swap api.ebay.com -> api.sandbox.ebay.com for sandbox.
-_OAUTH_URL = "https://api.ebay.com/identity/v1/oauth2/token"
-_BROWSE_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
-_SCOPE = "https://api.ebay.com/oauth/api_scope"
+# eBay Cars & Trucks search URL.
+# _sop=10 = newly listed first (best for deal-finding)
+_SEARCH_URL = "https://www.ebay.com/sch/Cars-Trucks/6001/i.html"
 
-# eBay Motors > Cars & Trucks category id.
-_CARS_TRUCKS_CATEGORY = "6001"
-_MARKETPLACE = "EBAY_MOTORS_US"
+_TIMEOUT = 10  # seconds per request
 
-_TIMEOUT = 10  # seconds
+# Realistic browser User-Agents to rotate through.
+_USER_AGENTS = [
+    (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    (
+        "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) "
+        "Gecko/20100101 Firefox/125.0"
+    ),
+    (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    (
+        "Mozilla/5.0 (X11; Linux x86_64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/123.0.0.0 Safari/537.36"
+    ),
+]
+
+# Regex to extract a 4-digit year from a title string.
+_YEAR_RE = re.compile(r"\b(19[89]\d|20[012]\d)\b")
+# Regex to extract mileage from subtitle/text (e.g. "55,000 mi." or "23K miles").
+_MILEAGE_RE = re.compile(r"([\d,]+(?:\.\d+)?)\s*[Kk]?\s*mi(?:les?)?", re.IGNORECASE)
 
 
 class EbayMotorsScraper:
-    """Keyword search against eBay Motors via the Browse API.
+    """Scrape eBay Motors Cars & Trucks search results using requests + BS4.
 
-    OAuth client-credentials token is cached in-memory and refreshed ~1 min
-    before expiry. Credentials are read from EBAY_APP_ID (Client ID) and
-    EBAY_CERT_ID (Client Secret) environment variables.
+    Why: The eBay Browse API OAuth flow was rejected; a direct page scraper
+    requires no credentials, has no rate quotas, and is simpler to maintain.
+    What: Fetches paginated eBay search HTML, parses li.s-card elements, and
+    maps fields to the DealFinder listing schema.
+    Test: Instantiate and call search("2023 chevy bolt ev", max_results=5);
+    assert all returned dicts have non-empty "title", "price", and "url" keys.
     """
 
-    def __init__(self, app_id: str | None = None, cert_id: str | None = None):
-        self.app_id = app_id or os.getenv("EBAY_APP_ID")
-        self.cert_id = cert_id or os.getenv("EBAY_CERT_ID")
-        self._token: str | None = None
-        self._token_expiry: float = 0.0
-
-    # -- auth ----------------------------------------------------------------
-    def _get_token(self) -> str | None:
-        """Return a valid OAuth bearer token, fetching/refreshing as needed.
-
-        Returns None (and logs) if credentials are missing or the token call
-        fails -- callers treat that as "no results".
-        """
-        if not self.app_id or not self.cert_id:
-            logger.warning("eBay: EBAY_APP_ID / EBAY_CERT_ID not set; cannot authenticate")
-            return None
-
-        # Reuse cached token until ~60s before it expires.
-        if self._token and time.time() < self._token_expiry - 60:
-            return self._token
-
-        basic = base64.b64encode(f"{self.app_id}:{self.cert_id}".encode()).decode()
-        headers = {
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Authorization": f"Basic {basic}",
-        }
-        data = {"grant_type": "client_credentials", "scope": _SCOPE}
-        try:
-            resp = requests.post(_OAUTH_URL, headers=headers, data=data, timeout=_TIMEOUT)
-            resp.raise_for_status()
-            payload = resp.json()
-        except Exception as exc:  # noqa: BLE001 - fail silently
-            logger.warning("eBay OAuth token request failed: %s", exc)
-            return None
-
-        self._token = payload.get("access_token")
-        self._token_expiry = time.time() + float(payload.get("expires_in", 7200))
-        return self._token
-
-    # -- search --------------------------------------------------------------
-    def search(self, query: str, limit: int = 50,
-               min_price: float | None = None,
-               max_price: float | None = None) -> list[dict[str, Any]]:
+    def search(
+        self,
+        query: str,
+        max_results: int = 50,
+        min_price: float | None = None,
+        max_price: float | None = None,
+    ) -> list[dict[str, Any]]:
         """Search eBay Motors Cars & Trucks for `query`.
 
-        Returns a list of DealFinder-schema listing dicts; [] on any failure.
+        Why: Primary entry point — mirrors crawl_craigslist_logic's signature.
+        What: Pages through results (up to max_results ceiling), returns list
+        of DealFinder-schema listing dicts.
+        Test: Call with query="2023 chevy bolt ev"; assert len(results) > 0
+        and results[0]["source"] == "ebay".
         """
-        token = self._get_token()
-        if not token:
-            return []
+        results: list[dict[str, Any]] = []
+        page = 1
+
+        while len(results) < max_results:
+            page_results = self._fetch_page(query, page, min_price, max_price)
+            if not page_results:
+                break  # No more results or an error — stop paging
+            results.extend(page_results)
+            if len(page_results) < 5:
+                break  # Sparse page means we've exhausted results
+            if len(results) >= max_results:
+                break
+            page += 1
+            # Polite delay between page requests (1–2 seconds)
+            time.sleep(random.uniform(1.0, 2.0))
+
+        trimmed = results[:max_results]
+        logger.info("eBay Motors %r => %d results (pages=%d)", query, len(trimmed), page)
+        return trimmed
+
+    def _fetch_page(
+        self,
+        query: str,
+        page: int,
+        min_price: float | None,
+        max_price: float | None,
+    ) -> list[dict[str, Any]]:
+        """Fetch and parse one page of eBay search results.
+
+        Why: Isolates HTTP + parse into a single retryable unit.
+        What: Returns list of parsed listing dicts for this page; [] on any error.
+        Test: Pass a known query and page=1; assert returned list is non-empty.
+        """
+        params: dict[str, Any] = {
+            "_nkw": query,
+            "_sop": 10,   # newly listed first
+            "_pgn": page,
+        }
+        if min_price is not None:
+            params["_udlo"] = int(min_price)
+        if max_price is not None:
+            params["_udhi"] = int(max_price)
 
         headers = {
-            "Authorization": f"Bearer {token}",
-            "X-EBAY-C-MARKETPLACE-ID": _MARKETPLACE,
-            "Content-Type": "application/json",
+            "User-Agent": random.choice(_USER_AGENTS),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate, br",
+            "DNT": "1",
         }
-        params: dict[str, Any] = {
-            "q": query,
-            "category_ids": _CARS_TRUCKS_CATEGORY,
-            "limit": min(limit, 200),
-        }
-        # Browse API price filter syntax: filter=price:[min..max],priceCurrency:USD
-        if min_price is not None or max_price is not None:
-            lo = "" if min_price is None else str(min_price)
-            hi = "" if max_price is None else str(max_price)
-            params["filter"] = f"price:[{lo}..{hi}],priceCurrency:USD"
 
         try:
-            resp = requests.get(_BROWSE_URL, headers=headers, params=params, timeout=_TIMEOUT)
+            resp = requests.get(
+                _SEARCH_URL, params=params, headers=headers, timeout=_TIMEOUT
+            )
             resp.raise_for_status()
-            payload = resp.json()
-        except Exception as exc:  # noqa: BLE001 - fail silently
-            logger.warning("eBay Browse search %r failed: %s", query, exc)
+        except Exception as exc:
+            logger.warning("eBay Motors HTTP error (page=%d, query=%r): %s", page, query, exc)
             return []
 
-        items = payload.get("itemSummaries") or []
-        results = [self._map_item(it) for it in items]
-        results = [r for r in results if r is not None]
-        logger.info("eBay Motors %r => %d results", query, len(results))
+        return self._parse_page(resp.text)
+
+    def _parse_page(self, html: str) -> list[dict[str, Any]]:
+        """Parse listing items from an eBay search results HTML page.
+
+        Why: Separates parsing from HTTP so unit tests can feed raw HTML directly.
+        What: Finds li.s-card elements in ul.srp-results, calls _parse_listing
+        per item, drops any that return None.
+        Test: Feed saved HTML fixture; assert at least one listing is returned.
+        """
+        soup = BeautifulSoup(html, "html.parser")
+        items = soup.select("ul.srp-results li.s-card")
+        results = []
+        for item in items:
+            parsed = self._parse_listing(item)
+            if parsed is not None:
+                results.append(parsed)
         return results
 
-    # -- mapping -------------------------------------------------------------
-    @staticmethod
-    def _spec(item: dict, name: str) -> str | None:
-        """Pull a named value out of localizedAspects / itemSpecifics."""
-        for aspect in item.get("localizedAspects") or []:
-            if (aspect.get("name") or "").lower() == name.lower():
-                return aspect.get("value")
-        return None
+    def _parse_listing(self, item: Any) -> dict[str, Any] | None:
+        """Extract DealFinder listing fields from a single li.s-card element.
 
-    def _map_item(self, item: dict) -> dict[str, Any] | None:
-        if not item:
+        Why: Maps eBay-specific HTML structure to the shared schema so results
+        are compatible with DB insert and scorer without any transformation.
+        What: Returns a dict with title/price/url/location/image/mileage/
+        year/make/model/source/is_new; returns None if the item lacks a URL
+        (URL is the DB primary key and required for deduplication).
+        Test: Pass a parsed BeautifulSoup li element; assert returned dict has
+        a non-None "url" and a "source" value of "ebay".
+        """
+        li_id = item.get("id", "")
+        # Skip pagination widgets and non-listing list items (no item id)
+        if not li_id.startswith("item"):
             return None
-        price_obj = item.get("price") or {}
-        price_val = price_obj.get("value")
-        price = f"${price_val}" if price_val else None
 
-        loc = item.get("itemLocation") or {}
-        location = ", ".join(
-            p for p in [loc.get("city"), loc.get("stateOrProvince")] if p
-        ) or loc.get("postalCode")
+        # --- title ---
+        title_el = item.find(class_="s-card__title")
+        title: str | None = title_el.get_text(strip=True) if title_el else None
+        if title:
+            # Remove eBay accessibility suffix injected into all links
+            title = re.sub(r"Opens in a new window or tab", "", title).strip()
+            # Strip eBay's "New Listing" prefix
+            title = re.sub(r"^New Listing\s*", "", title).strip()
+        if not title:
+            return None
 
-        image = (item.get("image") or {}).get("imageUrl")
+        # --- price ---
+        price_el = item.find(class_="s-card__price")
+        price_text = price_el.get_text(strip=True) if price_el else None
+        # Normalise: "$22,873.00" -> "$22873" (same format as CL/FB scrapers)
+        price: str | None = None
+        if price_text:
+            m = re.search(r"[\$]?([\d,]+(?:\.\d+)?)", price_text)
+            if m:
+                try:
+                    price = f"${int(float(m.group(1).replace(',', '')))}"
+                except (ValueError, OverflowError):
+                    price = price_text
+
+        # --- url ---
+        link_el = item.find("a", class_="s-card__link")
+        if link_el:
+            raw_href = link_el.get("href", "")
+        else:
+            # Fallback: first anchor with /itm/ in the href
+            a = item.find("a", href=re.compile(r"/itm/"))
+            raw_href = a.get("href", "") if a else ""
+        # Strip tracking query params — keep the clean /itm/<id> URL
+        url = raw_href.split("?")[0] if raw_href else None
+        if not url:
+            return None  # URL is the dedup key; without it skip this listing
+
+        # --- location ---
+        # eBay embeds "Located in <place>" as plain text within the card footer
+        full_text = item.get_text(" ")
+        loc_m = re.search(
+            r"Located in\s+([^\n\|]+?)(?:\s+Delivery|\s+Jun-|\s+Jul-|\s+Aug-"
+            r"|\s+Sep-|\s+Oct-|\s+Nov-|\s+Dec-|\s+Jan-|\s+Feb-|\s+Mar-"
+            r"|\s+Apr-|\s+May-|\s+\d{4}|$)",
+            full_text,
+        )
+        location = loc_m.group(1).strip() if loc_m else None
+
+        # --- image ---
+        img_el = item.find("img", class_="su-image")
+        if not img_el:
+            img_el = item.find("img")
+        image: str | None = None
+        if img_el:
+            image = img_el.get("src") or img_el.get("data-src")
+            # eBay uses a 1x1 gif placeholder for lazy-loaded images — skip it
+            if image and ("gif" in image.lower() or "placeholder" in image.lower()):
+                image = img_el.get("data-src") or None
+
+        # --- subtitle (condition, seller info, sometimes mileage) ---
+        sub_el = item.find(class_="s-card__subtitle")
+        subtitle: str = sub_el.get_text(strip=True) if sub_el else ""
+
+        # --- mileage: extract from subtitle or title if present ---
+        mileage: str | None = None
+        mi_m = _MILEAGE_RE.search(subtitle + " " + (title or ""))
+        if mi_m:
+            raw_mi = mi_m.group(1).replace(",", "")
+            # eBay sometimes lists "55K mi" — expand K suffix
+            if "k" in mi_m.group(0).lower() and "." not in raw_mi:
+                mileage = str(int(float(raw_mi) * 1000))
+            else:
+                mileage = raw_mi
+
+        # --- year: extracted from the title ---
+        year: str | None = None
+        yr_m = _YEAR_RE.search(title or "")
+        if yr_m:
+            year = yr_m.group(1)
 
         return {
-            "title": item.get("title"),
+            "title": title,
             "price": price,
-            "url": item.get("itemWebUrl"),
-            "image": image,
+            "url": url,
             "location": location,
-            "mileage": self._spec(item, "Mileage"),
-            "year": self._spec(item, "Year") or self._spec(item, "Model Year"),
-            "make": self._spec(item, "Make"),
-            "model": self._spec(item, "Model"),
-            "source": "ebay_motors",
+            "image": image,
+            "mileage": mileage,
+            "year": year,
+            "make": None,   # Not reliably available in list HTML; VIN enrichment fills it
+            "model": None,
+            "source": "ebay",
             "is_new": False,
         }
 
 
-if __name__ == "__main__":  # manual smoke test (requires creds in env)
+if __name__ == "__main__":
     import json
     logging.basicConfig(level=logging.INFO)
     scraper = EbayMotorsScraper()
-    print(json.dumps(scraper.search("2023 chevy bolt ev", limit=5), indent=2))
+    results = scraper.search("2023 chevy bolt ev", max_results=10)
+    print(json.dumps(results, indent=2))
