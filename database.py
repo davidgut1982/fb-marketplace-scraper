@@ -62,6 +62,15 @@ class Listing(Base):
     # set to NULL when the URL disappears from results.  Replaces hard delete
     # in remove_stale_results to prevent duplicate-URL re-insertion bug.
     last_seen_at = Column(DateTime, server_default=func.now())
+    # Retention clock: set once (COALESCE) when a listing first goes missing;
+    # cleared to NULL when it reappears (re-listed item). Cleanup purges rows
+    # where expired_at is older than 30 days; media is dropped for all
+    # expired rows regardless of age.
+    expired_at = Column(Text, nullable=True)
+    # NHTSA VIN enrichment: JSON string of decoded vehicle fields, populated by
+    # the scraper when a VIN is detected in a (vehicle) listing. Optional /
+    # nullable so non-car listings and missing-VIN cars are unaffected.
+    vin_data = Column(Text, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("search_id", "url", name="uix_search_id_url"),
@@ -85,6 +94,7 @@ class Listing(Base):
             "location": self.location,
             "image": self.image,
             "is_new": self.is_new,
+            "vin_data": self.vin_data,
             "timestamp": json_friendly_time
         }
 
@@ -112,7 +122,29 @@ def init_db():
             logger.info("Added last_seen_at column to results table (backfilled from timestamp)")
         except Exception as exc:
             logger.warning("Failed to add last_seen_at column: %s", exc)
-    
+
+    # Migration: ensure expired_at column exists on legacy DBs
+    if "expired_at" not in cols:
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("ALTER TABLE results ADD COLUMN expired_at TEXT"))
+                conn.commit()
+            logger.info("Added expired_at column to results table")
+        except Exception as exc:
+            logger.warning("Failed to add expired_at column: %s", exc)
+
+    # Migration: ensure vin_data column exists (NHTSA VIN enrichment).
+    # Non-destructive ADD COLUMN; safe to re-run.
+    if "vin_data" not in cols:
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("ALTER TABLE results ADD COLUMN vin_data TEXT"))
+                conn.commit()
+            logger.info("Added vin_data column to results table")
+        except Exception as exc:
+            logger.warning("Failed to add vin_data column: %s", exc)
+
+
 def wipe_database():
     """Wipes the entire database by dropping all tables."""
     try:
@@ -142,21 +174,25 @@ def get_or_insert_search_criteria(city, category, query):
 
 def insert_new_results(search_id, results):
     """Insert new results into the database. Also refresh last_seen_at for
-    URLs already in this search (soft-touch instead of re-insert)."""
+    URLs already in this search (soft-touch instead of re-insert).
+    Re-seen URLs also have expired_at cleared to NULL so the retention clock
+    resets if an item was previously delisted and is now relisted."""
     existing_urls = {listing.url for listing in session.query(Listing.url).filter_by(search_id=search_id).all()}
     current_urls = [r.get("url") for r in results if r.get("url")]
 
-    # Refresh last_seen_at for URLs we've seen before in this search
+    # Refresh last_seen_at for URLs we've seen before in this search.
+    # Also clear expired_at: if a listing reappears it is active again and
+    # the retention clock resets to NULL (no expiry).
     refreshed_urls = [u for u in current_urls if u in existing_urls]
     if refreshed_urls:
         try:
             session.execute(
                 update(Listing)
                 .where(Listing.search_id == search_id, Listing.url.in_(refreshed_urls))
-                .values(last_seen_at=func.now())
+                .values(last_seen_at=func.now(), expired_at=None)
             )
             session.commit()
-            logger.debug(f"Refreshed last_seen_at for {len(refreshed_urls)} existing URLs")
+            logger.debug(f"Refreshed last_seen_at and cleared expired_at for {len(refreshed_urls)} existing URLs")
         except Exception as exc:
             session.rollback()
             logger.warning(f"Failed to refresh last_seen_at: {exc}")
@@ -173,6 +209,8 @@ def insert_new_results(search_id, results):
             image = listing.get("image"),
             is_new = True,
             last_seen_at = func.now(),
+            expired_at = None,
+            vin_data = listing.get("vin_data"),
         )
         for index, listing in enumerate(results)
         if listing.get("url") not in existing_urls
@@ -222,23 +260,38 @@ def set_all_not_new(search_id):
         logger.error(f"An error occurred while updating listing 'is_new' records: {e}")
 
 def remove_stale_results(search_id, results):
-    """Soft-mark listings no longer present in latest results by setting
-    last_seen_at = NULL. Does NOT delete rows -- preserves scoring history
-    and prevents duplicate-URL re-insertion bug."""
+    """Soft-mark listings no longer present in latest results.
+
+    Sets last_seen_at=NULL for gone items. Also sets expired_at to the current
+    time on the FIRST transition only (COALESCE semantics): if expired_at is
+    already non-NULL from a prior scrape, it is left unchanged so the 30-day
+    retention clock is not reset on each subsequent scrape.
+
+    Does NOT delete rows -- preserves scoring history and prevents the
+    duplicate-URL re-insertion bug.
+    """
     try:
         latest_urls = {listing.get("url") for listing in results}
 
+        # Use func.coalesce so expired_at is only stamped on the first miss.
+        # The ORM update() supports arbitrary SQL expressions in .values().
         stmt = (
             update(Listing)
             .where(
                 Listing.search_id == search_id,
                 ~Listing.url.in_(latest_urls),
             )
-            .values(last_seen_at=None)
+            .values(
+                last_seen_at=None,
+                expired_at=func.coalesce(Listing.expired_at, func.now()),
+            )
         )
         engine_result = session.execute(stmt)
         session.commit()
-        logger.info(f"Soft-marked {engine_result.rowcount} stale listings (last_seen_at=NULL).")
+        logger.info(
+            f"Soft-marked {engine_result.rowcount} stale listings "
+            f"(last_seen_at=NULL, expired_at set on first miss only)."
+        )
 
     except Exception as e:
         session.rollback()  # Rollback the transaction on error

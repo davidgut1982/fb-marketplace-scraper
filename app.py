@@ -9,6 +9,7 @@ Usage: python app.py
 """
 
 import atexit, json, logging, os, random, re, signal, sys, time, urllib.parse, uvicorn
+from concurrent.futures import ThreadPoolExecutor
 import requests
 os.environ.setdefault("DISPLAY", ":99")
 
@@ -24,8 +25,46 @@ from playwright._impl._errors import TimeoutError
 
 from database import get_or_insert_search_criteria, remove_stale_results, insert_new_results, get_new_results, get_results, set_all_not_new, init_db, Listing
 import pyOfferUp
-from models import FBClassBullshit, MARKETPLACE_URL
+from models import FBClassBullshit, MARKETPLACE_URL, VEHICLE_SOURCE_CATEGORIES, CRAIGSLIST_CATEGORY_MAP
 from human_behavior import human_delay, human_scroll, human_mouse_jitter, stealth_init
+
+# ---------------------------------------------------------------------------
+# NHTSA VIN enrichment (optional, best-effort).
+#
+# nhtsa.py lives in the glue/ package, which is a separate venv/tree from the
+# scraper. Add it to sys.path and import defensively: if it can't be loaded the
+# scraper must still run normally (enrichment just becomes a no-op).
+# ---------------------------------------------------------------------------
+sys.path.insert(0, "/opt/dealfinder/glue")
+try:
+    import nhtsa as _nhtsa  # noqa: E402
+except Exception as _e:  # noqa: BLE001
+    _nhtsa = None
+    logging.getLogger(__name__).warning("NHTSA enrichment unavailable: %s", _e)
+
+
+def enrich_with_vin(result: dict) -> dict:
+    """Best-effort: detect a VIN in the listing's title and attach NHTSA data.
+
+    Adds result['vin'] and result['vin_data'] (a JSON string of decoded fields)
+    when a VIN is found and decodes. Always returns the (possibly mutated) dict
+    and NEVER raises -- if nhtsa is missing, the VIN is absent, or NHTSA is down,
+    the listing passes through untouched.
+    """
+    if _nhtsa is None:
+        return result
+    try:
+        text = " ".join(str(result.get(k) or "") for k in ("title", "description"))
+        vin = _nhtsa.find_vin(text)
+        if not vin:
+            return result
+        decoded = _nhtsa.decode_vin(vin)
+        if decoded:
+            result["vin"] = vin
+            result["vin_data"] = json.dumps(decoded)
+    except Exception as exc:  # noqa: BLE001 - enrichment must never break a scrape
+        logging.getLogger(__name__).warning("VIN enrichment failed: %s", exc)
+    return result
 
 # Retrieve sensitive data from environment variables
 load_dotenv()
@@ -154,6 +193,36 @@ def get_or_create_browser():
     return _context
 
 
+# ---------------------------------------------------------------------------
+# Thread affinity for the Playwright sync API.
+#
+# FastAPI dispatches sync `def` route handlers across an anyio thread pool
+# (any free worker). Playwright's sync API binds its dispatcher greenlet to
+# the thread that first creates the playwright/browser objects. A later
+# request landing on a *different* worker thread raises
+#   greenlet.error: cannot switch to a different thread
+# and the FB crawl returns 0 results (intermittent, scheduling-dependent).
+#
+# Fix: run every Playwright-touching call on ONE dedicated worker thread via a
+# single-thread executor. The greenlet binding is then always valid.
+# ---------------------------------------------------------------------------
+_pw_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="playwright")
+
+
+def run_on_pw(fn, *args, **kwargs):
+    """Run a Playwright-touching callable on the dedicated browser thread.
+
+    Why: Playwright sync API is thread-affine; FastAPI sync handlers run on a
+    thread pool, so browser calls must be pinned to one thread to avoid
+    greenlet.error: cannot switch to a different thread.
+    What: Submits fn(*args, **kwargs) to the single-thread executor and blocks
+    for its result, re-raising any exception in the caller's thread.
+    Test: Hit /crawl_marketplace/new_results repeatedly; all calls must return
+    200 with no 'cannot switch to a different thread' in scraper.log.
+    """
+    return _pw_executor.submit(fn, *args, **kwargs).result()
+
+
 # Register cleanup hooks so we don't leak Firefox processes on shutdown.
 atexit.register(_shutdown_browser)
 
@@ -211,7 +280,7 @@ def crawl_marketplace(city: str, category: str, query: str) -> JSONResponse:
     Throws: HTTPException 500 on RuntimeError.
     """
     try:
-        results = crawl_marketplace_logic(city, category, query)
+        results = run_on_pw(crawl_marketplace_logic, city, category, query)
         return JSONResponse(results)
     except AssertionError as e:
         raise HTTPException(401, str(e))
@@ -232,7 +301,7 @@ def crawl_marketplace_new_results(city: str, category: str, query: str) -> JSONR
     """
     try:
         logger.debug("Entering crawl_marketplace_new_listings")
-        results = crawl_marketplace_logic(city, category, query)
+        results = run_on_pw(crawl_marketplace_logic, city, category, query)
 
         if len(results) > 0 and category != "test":
             search_id = get_or_insert_search_criteria(city, category, query)
@@ -263,8 +332,25 @@ def crawl_marketplace_logic(city, category, query):
     """
     # logger.debug(f"Params: {city}, {category}, {query}")
 
+    # source_category (e.g. "vehicles") may be embedded in the compound query
+    # string. When present it overrides ONLY the marketplace URL category
+    # section (so a car search hits /marketplace/{city}/vehicles) while the DB
+    # `category` passed to get_or_insert_search_criteria stays unchanged for
+    # scoring. We also strip source_category out of the FB query string so FB
+    # never sees an unknown param.
+    url_category = category
+    if "source_category=" in (query or ""):
+        kept = []
+        for part in query.split("&"):
+            if part.startswith("source_category="):
+                sc = urllib.parse.unquote_plus(part.split("=", 1)[1])
+                url_category = VEHICLE_SOURCE_CATEGORIES.get(sc, sc)
+            else:
+                kept.append(part)
+        query = "&".join(kept)
+
     # Define the URL to scrape.
-    inputs = (city, category, query)
+    inputs = (city, url_category, query)
     marketplace_url = MARKETPLACE_URL.format(*inputs)
     logger.info(f"Marketplace URL: {marketplace_url}")
 
@@ -400,6 +486,12 @@ def crawl_marketplace_logic(city, category, query):
                 listings.append(container)
         parsed = parse_listings(listings)
 
+        # Vehicle searches (/marketplace/{city}/vehicles): best-effort NHTSA VIN
+        # enrichment when a VIN appears in the listing title. No-op otherwise.
+        if url_category == "vehicles":
+            for rec in parsed:
+                enrich_with_vin(rec)
+
         logger.debug("Returning JSON; page closed, browser kept alive\n")
         return parsed
 
@@ -448,7 +540,7 @@ def parse_listings(listings):
     logger.info("Parsing listings...")
     parsed = []
     for i, listing in enumerate(listings):
-        result: dict[str, str | list[str] | None] = {
+        result: dict[str, str | list[str] | bool | None] = {
             "url": None,
             "title": None,
             "price": None,
@@ -514,19 +606,52 @@ def parse_listings(listings):
     return parsed
 
 
-def crawl_craigslist_logic(query: str, postal: str = "60098",
-                            distance: int = 100, category: str = "sss") -> list[dict]:
-    """Scrape Craigslist search results for Woodstock IL area."""
+_YEAR_RE = re.compile(r"\b(19[89]\d|20[0-3]\d)\b")          # plausible model year
+_MILEAGE_RE = re.compile(r"([\d,]{3,7})\s*(?:miles|mi\b|k\s*mi)", re.IGNORECASE)
 
-    # Map friendly category names to Craigslist category codes
-    category_map = {
-        "search":      "sss",   # all for sale
-        "tires":       "wta",   # wheels + tires
-        "electronics": "sys",   # computers / electronics
-        "bikes":       "bik",   # bikes
-        "sports":      "spo",   # sporting goods (rowing machines, etc.)
-    }
-    cl_category = category_map.get(category, category if len(category) <= 4 else "sss")
+
+def _apply_vehicle_fields(rec: dict, structured: dict) -> None:
+    """Populate make/model/year/mileage/condition/vin on a listing dict.
+
+    Prefers structured values (from JSON-LD) and falls back to parsing the
+    listing title for a model year and mileage. Empty/None values are dropped
+    so we never overwrite a real value with a blank one.
+    """
+    for k, v in (structured or {}).items():
+        if v not in (None, "", []):
+            rec[k] = v
+
+    title = rec.get("title") or ""
+    if not rec.get("year"):
+        ym = _YEAR_RE.search(title)
+        if ym:
+            rec["year"] = ym.group(1)
+    if not rec.get("mileage"):
+        mm = _MILEAGE_RE.search(title)
+        if mm:
+            rec["mileage"] = mm.group(1).replace(",", "")
+
+
+def crawl_craigslist_logic(query: str, postal: str = "60098",
+                            distance: int = 100, category: str = "sss",
+                            source_category: str | None = None) -> list[dict]:
+    """Scrape Craigslist search results for Woodstock IL area.
+
+    `category` is the DealFinder scoring/DB category (e.g. "search") and stays
+    overloaded across all sources. `source_category`, when provided, overrides
+    ONLY the Craigslist URL section so a car query can hit /search/cta
+    (cars+trucks) without changing the DB category used for scoring. The CTA
+    section exposes vehicle-specific fields (make/model/year/mileage/condition)
+    which we capture when present.
+    """
+
+    # source_category wins when set (e.g. "cta" or "vehicles" -> cta), else fall
+    # back to mapping the scoring category, else pass a short raw code through.
+    lookup = source_category or category
+    cl_category = CRAIGSLIST_CATEGORY_MAP.get(
+        lookup, lookup if lookup and len(lookup) <= 4 else "sss"
+    )
+    is_vehicle = cl_category == "cta"
 
     url = f"https://chicago.craigslist.org/search/{cl_category}"
     params = {
@@ -558,10 +683,25 @@ def crawl_craigslist_logic(query: str, postal: str = "60098",
     script_tag = soup.select_one("script[id='ld_searchpage_results']")
     results: list[dict] = []
 
+    # Craigslist's ld_searchpage_results JSON-LD items do NOT carry a posting
+    # URL, but the posting anchors are present in the DOM in the SAME order as
+    # the JSON-LD array. Collect ordered unique posting hrefs so we can backfill
+    # each result's url by position (the url is the DB key, so without this CTA
+    # results would be dropped at insert time).
+    ordered_post_urls: list[str] = []
+    _seen_post = set()
+    for _a in soup.find_all("a", href=re.compile(r"/d/.*\.html")):
+        _href = _a.get("href", "")
+        if _href and not _href.startswith("http"):
+            _href = "https://chicago.craigslist.org" + _href
+        if _href and _href not in _seen_post:
+            _seen_post.add(_href)
+            ordered_post_urls.append(_href)
+
     if script_tag:
         try:
             json_data = json.loads(script_tag.text).get("itemListElement", [])
-            for entry in json_data:
+            for _idx, entry in enumerate(json_data):
                 item   = entry.get("item", {})
                 offers = item.get("offers", {})
                 loc    = offers.get("availableAtOrFrom", {}).get("address", {})
@@ -579,15 +719,44 @@ def crawl_craigslist_logic(query: str, postal: str = "60098",
                 region   = loc.get("addressRegion", "")
                 location = ", ".join(p for p in [locality, region] if p)
 
-                results.append({
+                # Backfill the posting URL by position when the JSON-LD item has
+                # none (the normal case on the modern CTA/SSS pages).
+                item_url = item.get("url", "")
+                if not item_url and _idx < len(ordered_post_urls):
+                    item_url = ordered_post_urls[_idx]
+
+                rec = {
                     "title":    item.get("name", ""),
                     "price":    f"${int(price)}" if price is not None else None,
-                    "url":      item.get("url", ""),
+                    "url":      item_url,
                     "location": location,
                     "image":    (images[0] if isinstance(images, list) and images
                                  else images if isinstance(images, str) else None),
                     "is_new":   False,
-                })
+                }
+
+                # CTA (cars+trucks) listings expose vehicle-specific fields in the
+                # JSON-LD item. Capture whatever is present; fall back to parsing
+                # the title for year when the structured field is absent.
+                if is_vehicle:
+                    brand = item.get("brand")
+                    if isinstance(brand, dict):
+                        brand = brand.get("name")
+                    odometer = item.get("mileageFromOdometer")
+                    if isinstance(odometer, dict):
+                        odometer = odometer.get("value")
+                    vehicle_fields = {
+                        "make":      brand or item.get("manufacturer"),
+                        "model":     item.get("model"),
+                        "year":      item.get("modelDate") or item.get("vehicleModelDate"),
+                        "mileage":   odometer,
+                        "condition": item.get("itemCondition"),
+                        "vin":       item.get("vehicleIdentificationNumber"),
+                    }
+                    _apply_vehicle_fields(rec, vehicle_fields)
+                    enrich_with_vin(rec)
+
+                results.append(rec)
         except (json.JSONDecodeError, KeyError, TypeError) as e:
             logger.warning(f"Craigslist JSON-LD parse failed: {e}, falling back to HTML")
 
@@ -619,14 +788,20 @@ def crawl_craigslist_logic(query: str, postal: str = "60098",
                 location = loc_el.get_text(strip=True).strip("()") if loc_el else ""
 
                 if title:
-                    results.append({
+                    rec = {
                         "title":    title,
                         "price":    price_str,
                         "url":      href,
                         "location": location,
                         "image":    image,
                         "is_new":   False,
-                    })
+                    }
+                    if is_vehicle:
+                        # No structured fields in the HTML list view; derive year
+                        # from the title and attempt VIN enrichment from the title.
+                        _apply_vehicle_fields(rec, {})
+                        enrich_with_vin(rec)
+                    results.append(rec)
             except Exception:
                 continue
 
@@ -654,9 +829,13 @@ def crawl_craigslist_new_results(city: str, category: str, query: str) -> JSONRe
 
         search_term = params.get("query", "")
         distance    = int(params.get("radiusOverride", 100))
+        # source_category (e.g. "cta") overrides the Craigslist URL section for
+        # vehicle searches without changing the scoring/DB category.
+        source_category = params.get("source_category")
 
         results = crawl_craigslist_logic(search_term, postal="60098",
-                                          distance=distance, category=category)
+                                          distance=distance, category=category,
+                                          source_category=source_category)
 
         if results and category != "test":
             # Use city="craigslist" to keep CL results in a separate search_criteria row
@@ -682,15 +861,27 @@ def crawl_craigslist_new_results(city: str, category: str, query: str) -> JSONRe
 
 
 
-def crawl_offerup_logic(query: str, lat: float = 42.3147, lon: float = -88.4487) -> list[dict]:
-    """Search OfferUp using pyOfferUp library."""
+def crawl_offerup_logic(query: str, lat: float = 42.3147, lon: float = -88.4487,
+                        pickup_distance: int = 50) -> list[dict]:
+    """Search OfferUp using pyOfferUp library.
+
+    Why: the radius was previously hardcoded (pyOfferUp default 50mi), so an
+    IL-anchored search could not be widened/narrowed and OfferUp returned
+    out-of-region listings. pickup_distance is forwarded to OfferUp's GraphQL
+    'distance' param so the caller's radiusOverride is honored.
+    What: queries OfferUp by lat/lon within pickup_distance miles, returns
+    normalized listing dicts (title, price, url, location, image, source).
+    Test: call with pickup_distance=100 and confirm scraper.log shows the query
+    and that returned locations skew nearer; pass 5 and confirm fewer/closer hits.
+    """
     try:
         time.sleep(random.uniform(1.0, 2.5))
         posts = pyOfferUp.get_listings_by_lat_lon(
             query=query,
             lat=lat,
             lon=lon,
-            limit=100
+            limit=100,
+            pickup_distance=pickup_distance
         )
         results = []
         for p in posts:
@@ -732,7 +923,14 @@ def crawl_offerup_new_results(city: str, category: str, query: str) -> JSONRespo
                 params[urllib.parse.unquote_plus(k)] = urllib.parse.unquote_plus(v)
 
         search_term = params.get("query", "")
-        results = crawl_offerup_logic(search_term)
+        # Honor radiusOverride from the query string (default 50mi to match
+        # pyOfferUp). Previously this was parsed nowhere and OfferUp returned
+        # nationwide listings for a locally-anchored search.
+        try:
+            radius = int(params.get("radiusOverride", 50))
+        except (TypeError, ValueError):
+            radius = 50
+        results = crawl_offerup_logic(search_term, pickup_distance=radius)
 
         if results and category != "test":
             search_id = get_or_insert_search_criteria("offerup", category, query)

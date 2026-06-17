@@ -58,6 +58,44 @@ CONDITION = [
     "Used Fair"
 ]
 
+# ---------------------------------------------------------------------------
+# Car-marketplace category routing.
+#
+# A query's `source_category` (set in queries.yaml, e.g. "cta") selects the
+# correct vehicle section per source WITHOUT changing the DealFinder scoring
+# `category`, which stays overloaded across FB / Craigslist / OfferUp and is the
+# join key into search_criteria for the scorer.
+# ---------------------------------------------------------------------------
+
+# Craigslist URL section codes. "cta" = cars+trucks (by owner+dealer).
+CRAIGSLIST_CATEGORY_MAP = {
+    "search":      "sss",   # all for sale (default, non-car)
+    "tires":       "wta",   # wheels + tires
+    "electronics": "sys",   # computers / electronics
+    "bikes":       "bik",   # bikes
+    "sports":      "spo",   # sporting goods (rowing machines, etc.)
+    "cta":         "cta",   # cars + trucks (vehicle queries)
+    "vehicles":    "cta",   # alias so one source_category works for FB + CL
+    "cars":        "cta",
+}
+
+# Facebook Marketplace URL category section for vehicle queries. The FB URL is
+# https://www.facebook.com/marketplace/{city}/{category}?{params}; "vehicles"
+# is FB's dedicated cars section (exposes year/mileage filters + vehicle sorts).
+VEHICLE_SOURCE_CATEGORIES = {
+    "cta":      "vehicles",
+    "vehicles": "vehicles",
+    "cars":     "vehicles",
+}
+
+# FB Marketplace vehicle filter param names (used when building the vehicles
+# query string). These complement the vehicle sort constants already in SORT.
+FB_VEHICLE_PARAMS = {
+    "min_year":     "minYear",
+    "max_year":     "maxYear",
+    "max_mileage":  "maxMileage",
+}
+
 class FBClassBullshit(Enum):
     """Where to find these elements in the HTML"""
 
