@@ -533,12 +533,53 @@ def attempt_login(page):
     return False
 
 
+# Anchored on the price token (not field position) so both aria-label formats
+# parse with one regex: new-format listings carry an optional leading badge and
+# drop the trailing ", listing <id>" suffix; legacy listings have the suffix and
+# no badge. Both title and location use lazy .+? (not [^,]+) so they survive
+# internal commas (e.g. a title with an embedded list, or "Chicago, IL").
+ARIA_LABEL_RE = re.compile(
+    r"^(?:(?:Just listed|Just reduced|New listing)\s*,\s*)?"
+    r"(?P<title>.+?)\s*,\s*"
+    r"(?P<price>\$[\d,]+(?:\.\d{1,2})?|Free|\$0)\s*,\s*"
+    r"(?P<location>.+?)"
+    r"(?:\s*,\s*listing\s+\d+)?\s*$"
+)
+
+
+def parse_aria_label(aria: str) -> dict[str, str | None]:
+    """Extract title/price/location from a Marketplace listing aria-label.
+
+    Why: Facebook changed the aria-label format (~2026-12-11): new-format
+    listings prepend an optional badge ("Just listed", "Just reduced", "New
+    listing") and drop the trailing ", listing <id>" suffix, while
+    legacy-format listings (no badge, with the suffix) still show up mixed
+    in the same scrape. A single price-anchored regex replaces the old
+    position-based comma-split fallback, which mangled titles/locations
+    containing commas and truncated decimal prices like "$1,525.00" to "$1".
+    What: Returns {"title": str|None, "price": str|None, "location": str|None}.
+    All three are None when `aria` doesn't match either known format.
+    Test: parse_aria_label("Just listed, Renogy 200W Solar Panel, $125, Chicago, IL")
+    returns title="Renogy 200W Solar Panel", price="$125", location="Chicago, IL";
+    parse_aria_label("asdkfjasldkfj alsdkfj") returns all three as None.
+    """
+    match = ARIA_LABEL_RE.match(aria)
+    if not match:
+        return {"title": None, "price": None, "location": None}
+    return {
+        "title": match.group("title").strip(),
+        "price": match.group("price").strip(),
+        "location": match.group("location").strip(),
+    }
+
+
 def parse_listings(listings):
     """
     Parses listing containers. Extracts data from aria-label (stable) and image src.
-    aria-label format: "TITLE, $PRICE, LOCATION, listing ID"
+    aria-label format: "[badge, ]TITLE, $PRICE, LOCATION[, listing ID]"
     """
     logger.info("Parsing listings...")
+    unparsed_arias: list[str] = []
     parsed = []
     for i, listing in enumerate(listings):
         result: dict[str, str | list[str] | bool | None] = {
@@ -560,22 +601,17 @@ def parse_listings(listings):
         url_clean = href.split("/?")[0].split("?")[0]
         result["url"] = f"https://www.facebook.com{url_clean}/"
 
-        # Parse aria-label: "Title, $Price, Location, listing ID"
+        # Parse aria-label: "[badge, ]Title, $Price, Location[, listing ID]"
         aria = link.get("aria-label", "")
         if aria:
-            # Match pattern: title, price, location, listing ID
-            m = re.match(r"^(.*?),\s*(\$[\d,]+|Free|\$0),\s*(.*?),\s*listing \d+", aria)
-            if m:
-                result["title"] = m.group(1).strip()
-                result["price"] = m.group(2).strip()
-                result["location"] = m.group(3).strip()
-            else:
-                # Fallback: split by comma
-                parts = [p.strip() for p in aria.split(",")]
-                if len(parts) >= 2:
-                    result["title"] = parts[0]
-                    result["price"] = parts[1] if parts[1].startswith("$") or parts[1] == "Free" else None
-                    result["location"] = parts[2] if len(parts) > 2 else None
+            parsed_aria = parse_aria_label(aria)
+            result["title"] = parsed_aria["title"]
+            result["price"] = parsed_aria["price"]
+            result["location"] = parsed_aria["location"]
+            if parsed_aria["title"] is None or parsed_aria["price"] is None:
+                unparsed_arias.append(aria)
+        else:
+            unparsed_arias.append(aria)
 
         # Image: first img with a real src in the container
         for img in listing.find_all("img"):
@@ -602,6 +638,26 @@ def parse_listings(listings):
                         file.write("\n------------------\n")
                 else:
                     logger.debug(f"Listing {i} has no text")
+
+    # Data-quality guard: if a sizeable scrape run (>=10 listings) has a high
+    # share of unparseable aria-labels, the markup likely shifted again and a
+    # silent partial-parse would otherwise go unnoticed. Warn above 30%
+    # unparsed, escalate to error above 60%, each time including a raw sample
+    # so the new format can be diagnosed without re-scraping.
+    total = len(listings)
+    unparsed_count = len(unparsed_arias)
+    if total >= 10 and unparsed_count:
+        pct = unparsed_count / total * 100
+        sample = unparsed_arias[0]
+        message = (
+            f"Data-quality alert: {unparsed_count}/{total} listings "
+            f"({pct:.0f}%) had unparseable aria-labels. "
+            f"Sample: {sample!r}"
+        )
+        if pct > 60:
+            logger.error(message)
+        elif pct > 30:
+            logger.warning(message)
 
     logger.info(f'Parsed {len(parsed)} listings.')
     return parsed
